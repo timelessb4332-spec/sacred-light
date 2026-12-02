@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#000">
+<title>Sacred Light</title>
+<style>
+html,body{margin:0;height:100%;background:#000;overflow:hidden;touch-action:manipulation;font-family:system-ui,sans-serif;color:#ddd}
+canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
+#start{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;background:#000;z-index:2;text-align:center;padding:24px}
+#start h1{font-weight:300;letter-spacing:.2em;margin:0;font-size:22px}
+#start p{margin:0;opacity:.6;font-size:14px;max-width:320px}
+button{background:none;border:1px solid #c9a961;color:#e8d7a8;padding:14px 26px;border-radius:30px;font-size:16px;letter-spacing:.1em}
+#info{position:fixed;left:10px;bottom:10px;font:11px monospace;opacity:.55;z-index:1;pointer-events:none;white-space:pre}
+video{display:none;position:fixed;inset:0;width:100%;height:100%;object-fit:cover;opacity:.35;z-index:1;pointer-events:none;mix-blend-mode:screen}
+#cam{position:fixed;top:10px;left:10px;z-index:3;padding:8px 14px;font-size:13px;display:none}
+#mute{position:fixed;top:10px;right:10px;z-index:3;padding:8px 14px;font-size:13px;display:none}
+</style></head><body>
+<canvas id="c"></canvas>
+<video id="v" playsinline muted autoplay></video>
+<div id="info"></div>
+<button id="mute">sound on</button>
+<button id="cam">show camera</button>
+<div id="start">
+  <h1>SACRED LIGHT</h1>
+  <p>Point the rear camera at light and colour. The shapes are equations whose numbers come from the light: colour ratios, brightness, hue and change. Colour also plays a soft tone on a golden-ratio scale. Tap to go fullscreen, double-tap to hide the readout.</p>
+  <button id="go">Start camera</button>
+  <button id="demo" style="border-color:#555;color:#999;font-size:13px;padding:10px 20px">Demo without camera</button>
+</div>
+<script>
+const PHI=(1+Math.sqrt(5))/2, TAU=Math.PI*2;
+const cv=document.getElementById('c'), g=cv.getContext('2d');
+const v=document.getElementById('v'), info=document.getElementById('info');
+const sm=document.createElement('canvas'); sm.width=sm.height=32;
+const sg=sm.getContext('2d',{willReadFrequently:true});
+let W,H,DPR, demo=false, showInfo=true;
+// smoothed state
+const S={r:.5,g:.5,b:.5,bri:.4,hue:30,sat:.4,chg:0,cool:0,rings:1.5,rot:0,t:0};
+let prev=null;
+// ---- frequency layer: computed ONLY from smoothed camera values (no mic, no feedback) ----
+const BASE=432, FMIN=110, FMAX=880;
+const SCALE=(()=>{const a=[];for(let k=-7;k<=7;k++){let f=BASE*Math.pow(PHI,k);while(f<FMIN)f*=2;while(f>=FMAX)f/=2;
+  if(!a.some(x=>Math.abs(x-f)<2))a.push(f);}return a.sort((x,y)=>x-y);})();
+const A={ctx:null,osc:null,trem:null,lfo:null,lfoD:null,master:null,muted:false,hz:BASE,target:BASE};
+function hueToHz(h){return SCALE[Math.min(SCALE.length-1,Math.floor(h/360*SCALE.length))];}
+function audioInit(){
+  try{const C=window.AudioContext||window.webkitAudioContext;if(!C)return;
+    const c=new C();A.ctx=c;
+    A.osc=c.createOscillator();A.osc.type='sine';A.osc.frequency.value=A.hz;
+    A.trem=c.createGain();A.trem.gain.value=1;
+    A.lfo=c.createOscillator();A.lfo.type='sine';A.lfo.frequency.value=.5;
+    A.lfoD=c.createGain();A.lfoD.gain.value=0;A.lfo.connect(A.lfoD);A.lfoD.connect(A.trem.gain);
+    A.master=c.createGain();A.master.gain.value=0;
+    A.osc.connect(A.trem);A.trem.connect(A.master);A.master.connect(c.destination);
+    A.osc.start();A.lfo.start();
+    const m=document.getElementById('mute');m.style.display='block';m.textContent='mute';
+  }catch(e){A.ctx=null;}
+}
+function audioUpdate(){
+  A.target=hueToHz(S.hue);
+  A.hz=lerp(A.hz,A.target,.03);               // smooth glide for geometry + readout
+  if(!A.ctx)return;const t=A.ctx.currentTime;
+  A.osc.frequency.setTargetAtTime(A.hz,t,.25);
+  const depth=Math.min(.4,S.chg*.6);             // slow tremolo from rate of colour change
+  A.lfo.frequency.setTargetAtTime(.3+S.chg*4,t,.5);
+  A.lfoD.gain.setTargetAtTime(depth,t,.5);A.trem.gain.setTargetAtTime(1-depth,t,.5);
+  const vol=A.muted?0:.03+S.bri*.17;             // brightness sets volume, gentle fades (no clicks)
+  A.master.gain.setTargetAtTime(vol,t,.15);
+}
+
+function resize(){DPR=Math.min(window.devicePixelRatio||1,2);W=innerWidth;H=innerHeight;cv.width=W*DPR;cv.height=H*DPR;g.setTransform(DPR,0,0,DPR,0,0);}
+addEventListener('resize',resize);resize();
+
+function rgb2hsv(r,g_,b){const mx=Math.max(r,g_,b),mn=Math.min(r,g_,b),d=mx-mn;let h=0;
+ if(d>1e-6){if(mx===r)h=((g_-b)/d)%6;else if(mx===g_)h=(b-r)/d+2;else h=(r-g_)/d+4;h*=60;if(h<0)h+=360;}
+ return [h,mx?d/mx:0,mx];}
+function lerp(a,b,k){return a+(b-a)*k}
+function lerpHue(a,b,k){let d=((b-a+540)%360)-180;return (a+d*k+360)%360}
+
+function sample(){
+  let r,gg,b;
+  if(demo){const t=performance.now()/1000;
+    r=.5+.5*Math.sin(t*.31);gg=.5+.5*Math.sin(t*.23+2);b=.5+.5*Math.sin(t*.17+4);
+  }else{
+    if(v.readyState<2)return;
+    sg.drawImage(v,0,0,32,32);
+    const d=sg.getImageData(0,0,32,32).data;let R=0,G=0,B=0;
+    for(let i=0;i<d.length;i+=4){R+=d[i];G+=d[i+1];B+=d[i+2];}
+    const n=d.length/4*255;r=R/n;gg=G/n;b=B/n;
+  }
+  const [h,s,_]=rgb2hsv(r,gg,b);
+  const bri=.2126*r+.7152*gg+.0722*b;
+  const chg=prev?Math.hypot(r-prev[0],gg-prev[1],b-prev[2]):0; prev=[r,gg,b];
+  const k=.06; // smoothing
+  S.r=lerp(S.r,r,k);S.g=lerp(S.g,gg,k);S.b=lerp(S.b,b,k);
+  S.bri=lerp(S.bri,bri,k);S.sat=lerp(S.sat,s,k);
+  if(s>.06)S.hue=lerpHue(S.hue,h,k); // keep last hue when grey
+  S.chg=lerp(S.chg,Math.min(chg*12,1),.04);
+  // coolness: 0 warm (reds/oranges/yellows/magenta), 1 cool (cyan/blue)
+  const cool=Math.max(0,Math.cos((S.hue-210)*Math.PI/180))*Math.min(1,S.sat*3);
+  S.cool=lerp(S.cool,cool,.05);
+  S.rings=lerp(S.rings,1+S.bri*4,.04); // 1 (Seed of Life) .. 5 rings (Flower of Life)
+}
+
+function circle(x,y,r){g.moveTo(x+r,y);g.arc(x,y,r,0,TAU);}
+
+// best simple ratio p/q (q<=8) for snapping: simple ratios -> crisp closed forms
+function ratio(x){let best=[1,1,9];for(let q=1;q<=8;q++){const p=Math.max(1,Math.round(x*q)),e=Math.abs(x-p/q);if(e<best[2]-1e-9)best=[p,q,e];}return best;}
+function snap(x,tol){const [p,q,e]=ratio(x);const s=Math.max(0,1-e/tol);const ss=s*s*(3-2*s);return {v:lerp(x,p/q,ss),p,q,s:ss};}
+let last=performance.now(), lastTap=0;
+function frame(now){
+  const dt=Math.min(.05,(now-last)/1000);last=now;S.t+=dt;
+  sample();
+  audioUpdate();
+  const speed=.03+S.chg*1.2; S.rot+=dt*speed;
+  g.globalCompositeOperation='source-over';g.globalAlpha=1;
+  g.fillStyle='rgba(0,0,0,'+(.14+S.chg*.3)+')';g.fillRect(0,0,W,H);
+  const M=Math.min(W,H), R=M*.44;
+  const sum=S.r+S.g+S.b+1e-3, hr=A.hz/BASE;
+  const light=Math.round(50+S.bri*25), sat=Math.round(55+S.sat*45);
+  g.save();g.translate(W/2,H/2);g.globalCompositeOperation='lighter';g.lineWidth=Math.max(1,M/600);
+  // 1) rose r = cos(k*theta), k = R/G ratio blended with Hz/432
+  const rg=Math.min(5,Math.max(.2,(S.r+.02)/(S.g+.02)));
+  const K=snap(lerp(rg,hr*2,.5),.05), k=K.v;
+  const thMax=TAU*(K.s>.5?K.q:12);
+  const wRose=.25+.75*S.r/sum*1.5;
+  g.save();g.rotate(S.rot);g.strokeStyle='hsl('+S.hue.toFixed(0)+','+sat+'%,'+light+'%)';g.globalAlpha=Math.min(1,wRose)*(.45+.4*K.s);g.beginPath();
+  const stepsR=Math.min(4000,Math.ceil(thMax*60));
+  for(let i=0;i<=stepsR;i++){const th=i/stepsR*thMax,rr=R*Math.cos(k*th);const x=Math.cos(th)*rr,y=Math.sin(th)*rr;i?g.lineTo(x,y):g.moveTo(x,y);}
+  g.stroke();g.restore();
+  // 2) harmonograph x=sin(fx t+ph)e^-dt, y=sin(fy t)e^-dt; fx/fy = Hz ratio / phi
+  const fy=PHI;
+  const H2=snap(hr/PHI*2,.04), fx=H2.v*fy;
+  const ph=S.hue*Math.PI/180+S.t*.05*(1-H2.s), d=.012-.010*S.bri;
+  const wH=.25+.75*S.g/sum*1.5;
+  g.save();g.rotate(-S.rot/PHI);g.strokeStyle='hsl('+((S.hue+120)%360).toFixed(0)+','+sat+'%,'+(light+5)+'%)';g.globalAlpha=Math.min(1,wH)*(.35+.35*H2.s);g.beginPath();
+  for(let i=0;i<=3000;i++){const t=i*.08,e=Math.exp(-d*t);const x=Math.sin(fx*t+ph)*e*R*.95,y=Math.sin(fy*t)*e*R*.95;i?g.lineTo(x,y):g.moveTo(x,y);}
+  g.stroke();g.restore();
+  // 3) phyllotaxis: n from brightness, spacing from blue, golden angle
+  const GA=Math.PI*(3-Math.sqrt(5)), N=Math.round(40+S.bri*900), c=R/Math.sqrt(N)*(.55+S.b*.9);
+  const wP=.25+.75*S.b/sum*1.5, dot=Math.max(1.2,M/400);
+  g.save();g.rotate(S.rot*PHI);g.fillStyle='hsl('+((S.hue+240)%360).toFixed(0)+','+sat+'%,'+(light+10)+'%)';g.globalAlpha=Math.min(1,wP)*.7;
+  for(let i=0;i<N;i++){const rr=c*Math.sqrt(i);if(rr>R*1.05)break;const a=i*GA;g.fillRect(Math.cos(a)*rr-dot/2,Math.sin(a)*rr-dot/2,dot,dot);}
+  g.restore();g.restore();
+  if(showInfo)info.textContent=(demo?'DEMO  ':'')+'rgb '+[S.r,S.g,S.b].map(x=>(x*255|0)).join(',')+'  bright '+S.bri.toFixed(2)+'  hue '+S.hue.toFixed(0)+'°  change '+S.chg.toFixed(2)+
+    '\nr = cos('+k.toFixed(3)+'·θ)   k = mix(R/G '+rg.toFixed(2)+', 2·Hz/432 '+(hr*2).toFixed(2)+')'+(K.s>.5?'  ≈ '+K.p+'/'+K.q+' closed':'  drifting')+
+    '\nx = sin('+fx.toFixed(3)+'t + '+ph.toFixed(2)+')·e^-'+d.toFixed(4)+'t   y = sin(1.618t)·e^-'+d.toFixed(4)+'t'+(H2.s>.5?'  ≈ '+H2.p+'/'+H2.q:'')+
+    '\nphyllotaxis n='+N+'  ∠137.5°  c='+c.toFixed(1)+' (blue)'+
+    '\ntone '+A.hz.toFixed(1)+' Hz'+(A.ctx?(A.muted?' (muted)':''):' (tap for sound)');
+  requestAnimationFrame(frame);
+}
+
+async function start(useDemo){
+  demo=useDemo;
+  if(!demo){
+    try{
+      const st=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'},width:{ideal:320},height:{ideal:240}},audio:false});
+      v.srcObject=st;await v.play();
+    }catch(e){alert('Camera unavailable ('+e.name+'). Running demo mode. The camera needs an https:// link and permission.');demo=true;}
+  }
+  document.getElementById('start').remove();
+  if(!demo)document.getElementById('cam').style.display='block';
+  try{navigator.wakeLock&&navigator.wakeLock.request('screen')}catch(e){}
+  requestAnimationFrame(frame);
+}
+document.getElementById('go').onclick=()=>{fs();audioInit();start(false)};
+document.getElementById('demo').onclick=()=>{fs();audioInit();start(true)};
+document.getElementById('cam').onclick=e=>{e.stopPropagation();const on=v.style.display!=='block';v.style.display=on?'block':'none';e.target.textContent=on?'hide camera':'show camera';};
+document.getElementById('mute').onclick=e=>{e.stopPropagation();
+  if(!A.ctx){audioInit();return;}A.muted=!A.muted;if(A.ctx.state==='suspended')A.ctx.resume();e.target.textContent=A.muted?'sound on':'mute';};
+function fs(){const d=document.documentElement;if(!document.fullscreenElement&&d.requestFullscreen)d.requestFullscreen().catch(()=>{});}
+cv.addEventListener('click',()=>{const n=performance.now();
+  if(n-lastTap<300){showInfo=!showInfo;info.textContent='';} else fs(); lastTap=n;});
+</script></body></html>
